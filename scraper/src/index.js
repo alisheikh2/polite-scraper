@@ -1,29 +1,37 @@
 /**
  * W5 · A9 — The polite scraper (JavaScript lane)
  *
- * Stage 4: clean it, check it, store it.
- * Raw strings are ingredients; the schema is the recipe.
- * price_text "£51.77" becomes price_gbp 51.77 (raw text kept alongside),
- * every record is validated with Zod BEFORE storage, failing records land in
- * output/errors.json with their reason, and good records go to output/books.json.
- * The canonical product_url is each record's identity — running twice yields
- * the same 60 records, never 120 (idempotency).
+ * Stage 5: one bad page must not kill the run.
+ * Each book page is handled on its own, so a broken page is logged and
+ * skipped while the good records survive. Timeouts and 5xx get ONE retry;
+ * a 404/403 is never retried. Every run ends with an honest report:
+ * output/run-report.json.
  *
- * Checkpoint: books.json has exactly 60 records, every price_gbp is a number,
- * every URL starts with https:// — and a second run still gives exactly 60.
+ * By default the run is CLEAN (60 records). To prove failure survival,
+ * pass --with-broken to inject one made-up book URL on purpose:
+ *     node src/index.js --with-broken
+ * The run still finishes, books.json still has the 60 good records, and
+ * run-report.json shows failed_pages: 1. (We break things on our side only —
+ * never by hammering the real site.)
+ *
+ * Checkpoint: with one fake URL, run finishes; books.json keeps 60 good
+ * records; run-report.json shows failed_pages: 1.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG } from "./config.js";
-import { politeFetch, cacheFileModifiedAt } from "./polite.js";
+import { politeFetch, cacheFileModifiedAt, stats, FetchError } from "./polite.js";
 import { extractBookLinks, extractNextPageUrl, extractBookRecord } from "./extract.js";
-import { normalizeRecord, NormalizeError } from "./normalize.js";
+import { normalizeRecord } from "./normalize.js";
 import { BookRecordSchema, schemaFailureReasons } from "./schema.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT_DIR = path.join(ROOT, CONFIG.outputDir);
+
+/** A made-up URL that does not exist — used ONLY to prove failure survival. */
+const BROKEN_URL = "https://books.toscrape.com/catalogue/this-book-does-not-exist_9999/index.html";
 
 async function crawlCatalogue() {
   const pages = [];
@@ -42,62 +50,42 @@ async function crawlCatalogue() {
   // Remove duplicate links before extraction — canonical URL is the identity.
   const seen = new Set();
   const unique = discovered.filter(({ url }) => (seen.has(url) ? false : (seen.add(url), true)));
-  return { pages, unique };
+  return { pages, discoveredCount: discovered.length, unique };
 }
 
-async function collectRawRecords(bookRefs) {
-  const records = [];
-  for (const { url, sourcePage } of bookRefs) {
+/**
+ * Fetch + extract ONE book, returning { record } on success or { failure }.
+ * This is the isolation boundary: whatever goes wrong in here is reported,
+ * never thrown up to kill the run.
+ */
+async function processBook({ url, sourcePage }) {
+  try {
     const res = await politeFetch(url);
-    // Provenance: fetched_at is when the copy was REALLY fetched (the cache
-    // file's mtime), not the moment of this possibly-cached read.
+    // Provenance: fetched_at = when the copy was REALLY fetched (cache mtime).
     const fetchedAt = cacheFileModifiedAt(res.cacheFile).toISOString();
-    records.push(extractBookRecord(res.html, { productUrl: url, sourcePage, fetchedAt }));
-  }
-  return records;
-}
-
-/** Normalize → validate → dedupe. Bad records are set aside with a reason. */
-function cleanCheckStore(rawRecords) {
-  const valid = new Map(); // product_url → record (canonical URL = identity)
-  const errors = [];
-  let duplicatesRemoved = 0;
-
-  for (const raw of rawRecords) {
-    let clean;
-    try {
-      clean = normalizeRecord(raw);
-    } catch (err) {
-      errors.push({
-        url: raw.product_url,
-        stage: "normalize",
-        reason: err.message,
-        at: new Date().toISOString(),
-      });
-      continue;
-    }
-
+    const raw = extractBookRecord(res.html, { productUrl: url, sourcePage, fetchedAt });
+    const clean = normalizeRecord(raw);
     const result = BookRecordSchema.safeParse(clean);
     if (!result.success) {
-      errors.push({
-        url: raw.product_url,
-        stage: "validate",
-        reason: schemaFailureReasons(result.error).join("; "),
-        at: new Date().toISOString(),
-      });
-      continue;
+      return {
+        failure: {
+          url,
+          stage: "validate",
+          reason: schemaFailureReasons(result.error).join("; "),
+          at: new Date().toISOString(),
+        },
+      };
     }
-
-    if (valid.has(clean.product_url)) {
-      duplicatesRemoved += 1; // same book twice counts once
-      continue;
+    return { record: result.data };
+  } catch (err) {
+    let reason = err.message;
+    if (err instanceof FetchError) {
+      if (err.kind === "http-status" && err.status === 404) reason += " — page does not exist; not retried";
+      else if (err.kind === "http-status" && err.status === 403) reason += " — the site said no; not retried";
+      else reason += ` (${err.kind})`;
     }
-    valid.set(clean.product_url, result.data);
+    return { failure: { url, stage: "fetch", reason, at: new Date().toISOString() } };
   }
-
-  // Deterministic order → reruns produce byte-identical output files.
-  const books = [...valid.values()].sort((a, b) => a.product_url.localeCompare(b.product_url));
-  return { books, errors, duplicatesRemoved };
 }
 
 function writeJson(fileName, data) {
@@ -108,26 +96,78 @@ function writeJson(fileName, data) {
 }
 
 async function main() {
-  console.log(`Stage 4: cleaning, checking and storing books from ${CONFIG.siteName}...`);
-  const { pages, unique } = await crawlCatalogue();
-  console.log(`catalogue_pages=${pages.length} unique_urls=${unique.length}`);
+  const startedAt = new Date();
+  const startMs = Date.now();
+  const withBroken = process.argv.includes("--with-broken");
 
-  const rawRecords = await collectRawRecords(unique);
-  console.log(`detail_pages=${rawRecords.length}`);
+  console.log(`Stage 5: scraping ${CONFIG.siteName} (polite, failure-tolerant)...`);
+  const { pages, discoveredCount, unique } = await crawlCatalogue();
+  console.log(`catalogue_pages=${pages.length} discovered=${discoveredCount} unique_urls=${unique.length}`);
 
-  const { books, errors, duplicatesRemoved } = cleanCheckStore(rawRecords);
+  // Break things on our side only: inject ONE made-up URL when asked.
+  const toFetch = [...unique];
+  if (withBroken) {
+    toFetch.push({ url: BROKEN_URL, sourcePage: "(injected for the failure drill)" });
+    console.log(`[DRILL] injected one deliberately broken URL: ${BROKEN_URL}`);
+  }
+
+  const valid = new Map(); // product_url → record (canonical URL = identity)
+  const errors = []; // schema/normalization failures → errors.json
+  const failedPages = []; // fetch failures → run-report.json
+  let duplicatesRemoved = 0;
+
+  for (const ref of toFetch) {
+    const { record, failure } = await processBook(ref);
+    if (failure) {
+      if (failure.stage === "fetch") {
+        failedPages.push(failure);
+        console.log(`[SKIP] ${failure.url} — ${failure.reason}`);
+      } else {
+        errors.push(failure);
+        console.log(`[INVALID] ${failure.url} — ${failure.reason}`);
+      }
+      continue; // one bad page never kills the run
+    }
+    if (valid.has(record.product_url)) {
+      duplicatesRemoved += 1; // same book twice counts once
+      continue;
+    }
+    valid.set(record.product_url, record);
+  }
+
+  // Deterministic order → reruns produce byte-identical output files.
+  const books = [...valid.values()].sort((a, b) => a.product_url.localeCompare(b.product_url));
   const booksFile = writeJson("books.json", books);
   const errorsFile = writeJson("errors.json", errors);
 
-  console.log(
-    `valid=${books.length} invalid=${errors.length} duplicates_removed=${duplicatesRemoved}`
-  );
-  console.log(`wrote ${booksFile} (${books.length} records) and ${errorsFile} (${errors.length} entries)`);
+  const finishedAt = new Date();
+  const report = {
+    target: CONFIG.siteName,
+    scope: `first ${CONFIG.maxCataloguePages} catalogue pages`,
+    started_at: startedAt.toISOString(),
+    finished_at: finishedAt.toISOString(),
+    duration_ms: Date.now() - startMs,
+    catalogue_pages: pages.length,
+    discovered_links: discoveredCount,
+    unique_book_urls: unique.length,
+    broken_url_injected: withBroken,
+    pages_fetched_real: stats.realRequests,
+    cache_hits: stats.cacheHits,
+    retries: stats.retries,
+    valid_records: books.length,
+    invalid_records: errors.length,
+    duplicates_removed: duplicatesRemoved,
+    failed_pages: failedPages.length,
+    failed_page_details: failedPages,
+    outputs: { books: booksFile, errors: errorsFile },
+  };
+  const reportFile = writeJson("run-report.json", report);
 
-  // Quick self-check of the checkpoint conditions:
-  const allNumeric = books.every((b) => typeof b.price_gbp === "number");
-  const allHttps = books.every((b) => b.product_url.startsWith("https://"));
-  console.log(`self-check: ${books.length} records, all price_gbp numeric=${allNumeric}, all URLs https=${allHttps}`);
+  console.log(
+    `valid=${books.length} invalid=${errors.length} failed_pages=${failedPages.length} ` +
+      `duplicates_removed=${duplicatesRemoved} real_requests=${stats.realRequests} cache_hits=${stats.cacheHits}`
+  );
+  console.log(`wrote ${booksFile}, ${errorsFile}, ${reportFile}`);
 }
 
 main().catch((err) => {

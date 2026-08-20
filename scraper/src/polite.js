@@ -7,6 +7,9 @@
  *   3. Read the receipt     → only HTTP 200 counts as a fetched page.
  *   4. Go slowly            → at least CONFIG.minDelayMs between real requests.
  *   5. Fetch once, cache once → saved HTML is reused; the site feels us once.
+ *   6. Retry like a guest   → one retry after a timeout/5xx; NEVER retry a
+ *      404 (asking again will not create the page) or a 403 (the site said
+ *      no — asking again is how a polite robot becomes a pest).
  */
 
 import fs from "node:fs";
@@ -23,6 +26,24 @@ export const stats = {
   cacheHits: 0,
   retries: 0,
 };
+
+/** Error with a machine-readable kind so callers can decide what to do. */
+export class FetchError extends Error {
+  constructor(message, { kind, status, url }) {
+    super(message);
+    this.name = "FetchError";
+    this.kind = kind; // "http-status" | "timeout" | "network"
+    this.status = status ?? null;
+    this.url = url;
+  }
+}
+
+/** Should we spend one more attempt on this failure? */
+function isRetryable(err) {
+  if (err.kind === "timeout" || err.kind === "network") return true;
+  if (err.kind === "http-status") return err.status >= 500; // server errors only
+  return false; // 404 / 403 / other 4xx: never retry
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let firstRealRequest = true;
@@ -50,7 +71,7 @@ export function cacheFileFor(url) {
   return path.join(CACHE_DIR, subDir, name);
 }
 
-/** One HTTP request with user-agent and timeout. Throws on network failure/timeout. */
+/** One HTTP request with user-agent and timeout. Throws FetchError on failure. */
 async function requestOnce(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CONFIG.timeoutMs);
@@ -61,33 +82,34 @@ async function requestOnce(url) {
       signal: controller.signal,
     });
     const html = await res.text();
-    return { status: res.status, html };
-  } catch (err) {
-    if (err.name === "AbortError") {
-      const e = new Error(`timeout after ${CONFIG.timeoutMs} ms`);
-      e.kind = "timeout";
-      throw e;
+    if (res.status !== 200) {
+      throw new FetchError(`HTTP ${res.status}`, { kind: "http-status", status: res.status, url });
     }
-    const e = new Error(`network error: ${err.message}`);
-    e.kind = "network";
-    throw e;
+    return html;
+  } catch (err) {
+    if (err instanceof FetchError) throw err;
+    if (err.name === "AbortError") {
+      throw new FetchError(`timeout after ${CONFIG.timeoutMs} ms`, { kind: "timeout", url });
+    }
+    throw new FetchError(`network error: ${err.message}`, { kind: "network", url });
   } finally {
     clearTimeout(timer);
   }
 }
 
 /**
- * Fetch a page politely: cache first, then one real request with delay,
- * user-agent, timeout and a status-code check. Only HTTP 200 is accepted —
- * anything else is a failed fetch, not HTML to parse.
+ * Fetch a page politely: cache first, then a real request with delay,
+ * user-agent, timeout and a status-code check — with ONE retry for
+ * retryable failures only.
  *
  * @param {string} url absolute URL to fetch
  * @returns {{url:string, status:number, html:string, fromCache:boolean, bytes:number, cacheFile:string}}
+ * @throws {FetchError} when the page cannot be fetched
  */
 export async function politeFetch(url) {
   const cacheFile = cacheFileFor(url);
 
-  // 5. Fetch once, cache once.
+  // 5. Fetch once, cache once. Cache hits need no delay — they never leave the computer.
   if (fs.existsSync(cacheFile)) {
     const html = fs.readFileSync(cacheFile, "utf8");
     stats.cacheHits += 1;
@@ -95,31 +117,43 @@ export async function politeFetch(url) {
     return { url, status: 200, html, fromCache: true, bytes: Buffer.byteLength(html), cacheFile };
   }
 
-  // 4. Go slowly — but only between real requests; the first one may go out at once.
-  if (!firstRealRequest) await sleep(CONFIG.minDelayMs);
-  firstRealRequest = false;
+  const maxAttempts = 2; // initial try + one retry
+  let lastError = null;
 
-  // 1 + 2. Say who you are, never wait forever.
-  const started = Date.now();
-  const { status, html } = await requestOnce(url);
-  stats.realRequests += 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // 4. Go slowly between real requests; the very first one may go out at once.
+    if (!firstRealRequest) await sleep(CONFIG.minDelayMs);
+    firstRealRequest = false;
 
-  // 3. Read the receipt: only 200 means "here is your page".
-  if (status !== 200) {
-    const err = new Error(`HTTP ${status}`);
-    err.kind = "http-status";
-    err.status = status;
-    err.url = url;
-    throw err;
+    const started = Date.now();
+    try {
+      // 1 + 2. Say who you are, never wait forever.
+      const html = await requestOnce(url);
+      stats.realRequests += 1;
+
+      // 3. Read the receipt: only 200 reaches this point.
+      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+      fs.writeFileSync(cacheFile, html);
+      console.log(
+        `[FETCH] ${url} -> 200 · ${Buffer.byteLength(html)} bytes · ${Date.now() - started} ms` +
+          `${attempt > 1 ? ` · attempt ${attempt}` : ""} -> ${path.relative(ROOT, cacheFile)}`
+      );
+      return { url, status: 200, html, fromCache: false, bytes: Buffer.byteLength(html), cacheFile };
+    } catch (err) {
+      stats.realRequests += 1;
+      lastError = err;
+      // 6. Retry once — and only when retrying makes sense.
+      if (attempt < maxAttempts && isRetryable(err)) {
+        stats.retries += 1;
+        console.log(`[RETRY] ${url} failed (${err.message}); waiting ${CONFIG.retryWaitMs} ms, then attempt 2 of ${maxAttempts}`);
+        await sleep(CONFIG.retryWaitMs);
+        continue;
+      }
+      break;
+    }
   }
 
-  fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-  fs.writeFileSync(cacheFile, html);
-
-  console.log(
-    `[FETCH] ${url} -> ${status} · ${Buffer.byteLength(html)} bytes · ${Date.now() - started} ms -> ${path.relative(ROOT, cacheFile)}`
-  );
-  return { url, status, html, fromCache: false, bytes: Buffer.byteLength(html), cacheFile };
+  throw lastError;
 }
 
 /** Last-modified time of a cached copy = when the page was really fetched (provenance). */

@@ -1,0 +1,23 @@
+{
+  "target": "Books to Scrape",
+  "scope": "first 3 catalogue pages",
+  "started_at": "2026-08-20T13:13:59.408Z",
+  "finished_at": "2026-08-20T13:13:59.801Z",
+  "duration_ms": 393,
+  "catalogue_pages": 3,
+  "discovered_links": 60,
+  "unique_book_urls": 60,
+  "broken_url_injected": false,
+  "pages_fetched_real": 0,
+  "cache_hits": 63,
+  "retries": 0,
+  "valid_records": 60,
+  "invalid_records": 0,
+  "duplicates_removed": 0,
+  "failed_pages": 0,
+  "failed_page_details": [],
+  "outputs": {
+    "books": "output/books.json",
+    "errors": "output/errors.json"
+  }
+}

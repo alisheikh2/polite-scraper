@@ -30,6 +30,9 @@ export const CONFIG = {
    */
   minDelayMs: 600,
 
+  /** Wait before the one allowed retry (after a timeout or a 5xx). */
+  retryWaitMs: 1_000,
+
   /** Where fetched HTML is cached (gitignored). */
   cacheDir: "cache",
 
