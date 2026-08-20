@@ -1,9 +1,9 @@
 {
   "target": "Books to Scrape",
   "scope": "first 3 catalogue pages",
-  "started_at": "2026-08-20T13:13:59.408Z",
-  "finished_at": "2026-08-20T13:13:59.801Z",
-  "duration_ms": 393,
+  "started_at": "2026-08-20T13:15:27.344Z",
+  "finished_at": "2026-08-20T13:15:27.746Z",
+  "duration_ms": 402,
   "catalogue_pages": 3,
   "discovered_links": 60,
   "unique_book_urls": 60,
