@@ -1,0 +1,11 @@
+# Dependencies
+node_modules/
+
+# Cached HTML copies — the point of the cache is that the site is NOT re-hit,
+# and a repo does not need 63 saved copies of someone else's pages.
+cache/
+
+# Logs and OS noise
+*.log
+npm-debug.log*
+.DS_Store

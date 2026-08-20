@@ -1,0 +1,20 @@
+{
+  "name": "polite-scraper-a9",
+  "version": "1.0.0",
+  "description": "W5 A9 - The polite scraper: first 3 catalogue pages of Books to Scrape, 60 books, clean checked JSON.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "keywords": [
+    "scraper",
+    "polite-scraping",
+    "books-to-scrape",
+    "flyrank"
+  ],
+  "license": "MIT",
+  "private": true
+}
