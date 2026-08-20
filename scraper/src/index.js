@@ -1,18 +1,29 @@
 /**
  * W5 · A9 — The polite scraper (JavaScript lane)
  *
- * Stage 3: extract the raw records.
- * Now open each book — and keep the receipt. Every book page is fetched with
- * the same politeness as Stage 1 (user-agent, timeout, status check, delay,
- * cache), parsed into a raw record with exactly eight keys, and source_page +
- * fetched_at stay on every record as provenance.
+ * Stage 4: clean it, check it, store it.
+ * Raw strings are ingredients; the schema is the recipe.
+ * price_text "£51.77" becomes price_gbp 51.77 (raw text kept alongside),
+ * every record is validated with Zod BEFORE storage, failing records land in
+ * output/errors.json with their reason, and good records go to output/books.json.
+ * The canonical product_url is each record's identity — running twice yields
+ * the same 60 records, never 120 (idempotency).
  *
- * Checkpoint: prints one complete raw record and detail_pages=60.
+ * Checkpoint: books.json has exactly 60 records, every price_gbp is a number,
+ * every URL starts with https:// — and a second run still gives exactly 60.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { CONFIG } from "./config.js";
 import { politeFetch, cacheFileModifiedAt } from "./polite.js";
 import { extractBookLinks, extractNextPageUrl, extractBookRecord } from "./extract.js";
+import { normalizeRecord, NormalizeError } from "./normalize.js";
+import { BookRecordSchema, schemaFailureReasons } from "./schema.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const OUTPUT_DIR = path.join(ROOT, CONFIG.outputDir);
 
 async function crawlCatalogue() {
   const pages = [];
@@ -28,7 +39,7 @@ async function crawlCatalogue() {
     pageUrl = extractNextPageUrl(res.html, pageUrl); // the site tells us where to go next
   }
 
-  // Remove duplicate links before the next stage — canonical URL is the identity.
+  // Remove duplicate links before extraction — canonical URL is the identity.
   const seen = new Set();
   const unique = discovered.filter(({ url }) => (seen.has(url) ? false : (seen.add(url), true)));
   return { pages, unique };
@@ -46,15 +57,77 @@ async function collectRawRecords(bookRefs) {
   return records;
 }
 
+/** Normalize → validate → dedupe. Bad records are set aside with a reason. */
+function cleanCheckStore(rawRecords) {
+  const valid = new Map(); // product_url → record (canonical URL = identity)
+  const errors = [];
+  let duplicatesRemoved = 0;
+
+  for (const raw of rawRecords) {
+    let clean;
+    try {
+      clean = normalizeRecord(raw);
+    } catch (err) {
+      errors.push({
+        url: raw.product_url,
+        stage: "normalize",
+        reason: err.message,
+        at: new Date().toISOString(),
+      });
+      continue;
+    }
+
+    const result = BookRecordSchema.safeParse(clean);
+    if (!result.success) {
+      errors.push({
+        url: raw.product_url,
+        stage: "validate",
+        reason: schemaFailureReasons(result.error).join("; "),
+        at: new Date().toISOString(),
+      });
+      continue;
+    }
+
+    if (valid.has(clean.product_url)) {
+      duplicatesRemoved += 1; // same book twice counts once
+      continue;
+    }
+    valid.set(clean.product_url, result.data);
+  }
+
+  // Deterministic order → reruns produce byte-identical output files.
+  const books = [...valid.values()].sort((a, b) => a.product_url.localeCompare(b.product_url));
+  return { books, errors, duplicatesRemoved };
+}
+
+function writeJson(fileName, data) {
+  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+  const file = path.join(OUTPUT_DIR, fileName);
+  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+  return path.relative(ROOT, file);
+}
+
 async function main() {
-  console.log(`Stage 3: crawling + extracting books from ${CONFIG.siteName}...`);
+  console.log(`Stage 4: cleaning, checking and storing books from ${CONFIG.siteName}...`);
   const { pages, unique } = await crawlCatalogue();
   console.log(`catalogue_pages=${pages.length} unique_urls=${unique.length}`);
 
-  const records = await collectRawRecords(unique);
-  console.log(`detail_pages=${records.length}`);
-  console.log("\nOne complete raw record (all eight keys, optional values may be null):");
-  console.log(JSON.stringify(records[0], null, 2));
+  const rawRecords = await collectRawRecords(unique);
+  console.log(`detail_pages=${rawRecords.length}`);
+
+  const { books, errors, duplicatesRemoved } = cleanCheckStore(rawRecords);
+  const booksFile = writeJson("books.json", books);
+  const errorsFile = writeJson("errors.json", errors);
+
+  console.log(
+    `valid=${books.length} invalid=${errors.length} duplicates_removed=${duplicatesRemoved}`
+  );
+  console.log(`wrote ${booksFile} (${books.length} records) and ${errorsFile} (${errors.length} entries)`);
+
+  // Quick self-check of the checkpoint conditions:
+  const allNumeric = books.every((b) => typeof b.price_gbp === "number");
+  const allHttps = books.every((b) => b.product_url.startsWith("https://"));
+  console.log(`self-check: ${books.length} records, all price_gbp numeric=${allNumeric}, all URLs https=${allHttps}`);
 }
 
 main().catch((err) => {
