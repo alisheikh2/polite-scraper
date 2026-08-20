@@ -18,7 +18,7 @@ export const CONFIG = {
    * Update the repo URL when you publish yours.
    */
   userAgent:
-    "FlyRankInternship-A9/1.0 (+https://github.com/flyrank-intern/w5-polite-scraper)",
+    "FlyRankInternship-A9/1.0 (+https://github.com/alisheikh2/polite-scraper)",
 
   /** A request must give up after this long — never wait forever. */
   timeoutMs: 10_000,
